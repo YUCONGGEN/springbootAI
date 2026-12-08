@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- 修复无 Redis 时限流/幂等内存回退缓存只增不减的内存泄漏：新增按时间节流的后台清理，窗口/过期后自动回收一次性 key（按用户/IP/请求维度），正在执行中的幂等占位不会被误清。
+- `clear_idempotent_cache()` 全量清理改用 Redis `SCAN` 游标分批删除，不再使用会阻塞整个 Redis 的 `KEYS` 命令。
+- `@Scheduled` 新增 `distributed` / `lock_name` / `lock_ttl` 参数：多实例/多进程部署时用 Redis 锁保证每次触发只有一个节点执行，避免定时任务被重复触发；未配置 Redis 时退化为单实例执行，Redis 不可用时跳过本次触发；文档补充多实例部署须知。
+
 ## [2.3.12] - 2026-10-08
 
 - 修复 Python 3.10 类型解析将默认值为 None 的 dict 参数包装为 Optional 后误识别为查询参数的问题；可空及带类型参数的 dict 统一按 JSON 请求体绑定，保留原始校验类型。

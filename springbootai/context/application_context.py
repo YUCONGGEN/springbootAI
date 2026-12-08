@@ -740,6 +740,11 @@ class ApplicationContext:
                     for annotation in annotations:
                         if isinstance(annotation, Scheduled):
                             task_id = f"{bean_name}.{name}"
+                            # 分布式锁名默认用 task_id，保证多实例间命名一致。
+                            lock_key = None
+                            if getattr(annotation, 'distributed', False):
+                                lock_key = (getattr(annotation, 'lock_name', None)
+                                            or task_id)
                             self._scheduler.schedule(
                                 task_id=task_id,
                                 func=method.__get__(instance),
@@ -747,6 +752,8 @@ class ApplicationContext:
                                 fixed_delay=annotation.fixed_delay,
                                 cron=annotation.cron,
                                 initial_delay=annotation.initial_delay,
+                                lock_key=lock_key,
+                                lock_ttl=getattr(annotation, 'lock_ttl', None),
                             )
 
     def _register_event_listeners(self) -> None:
