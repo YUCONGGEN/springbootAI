@@ -72,6 +72,15 @@ _trace_id_context: contextvars.ContextVar[Any] = contextvars.ContextVar(
 # 本地缓存刷新间隔（秒）
 _LOCAL_CACHE_TTL = 5
 
+# 限流本地回退缓存的 per-key 过期时间（Redis 缺失时用于清理，避免无限增长）。
+_rate_limit_expiry: Dict[str, float] = {}
+
+# 无 Redis 时，内存回退缓存需要定期清理过期项，否则一次性 key（如按用户/IP
+# 限流、按请求 ID 幂等）会永久驻留内存造成泄漏。下面的清理按时间节流，
+# 单进程兜底；跨进程精确限流仍需配置 Redis。
+_LOCAL_CACHE_SWEEP_INTERVAL = 60.0
+_local_cache_last_sweep = 0.0
+
 # 分段锁，按 key 的哈希值分片，减少锁竞争
 _NUM_SEGMENTS = 32
 _segment_locks = [threading.Lock() for _ in range(_NUM_SEGMENTS)]
@@ -82,6 +91,36 @@ def _get_segment_lock(key: str) -> threading.Lock:
     if isinstance(key, str):
         return _segment_locks[hash(key) % _NUM_SEGMENTS]
     return _segment_locks[0]
+
+
+def _sweep_local_guard_caches(now: float, *, force: bool = False) -> None:
+    """清理过期的内存限流/幂等回退条目，防止回退缓存无限增长。
+
+    调用方不得在持有任何分段锁时调用本函数：清理需要获取全部分段锁以与
+    并发的 reserve/claim 保持一致，持有单个分段锁再进入会造成死锁。
+    按 ``_LOCAL_CACHE_SWEEP_INTERVAL`` 节流，正常路径开销极低。
+    """
+    global _local_cache_last_sweep
+    if not force and now - _local_cache_last_sweep < _LOCAL_CACHE_SWEEP_INTERVAL:
+        return
+    for lock in _segment_locks:
+        lock.acquire()
+    try:
+        if not force and now - _local_cache_last_sweep < _LOCAL_CACHE_SWEEP_INTERVAL:
+            return
+        _local_cache_last_sweep = now
+        for key, expiry in list(_rate_limit_expiry.items()):
+            if expiry <= now:
+                _rate_limit_expiry.pop(key, None)
+                _rate_limit_local_cache.pop(key, None)
+        for key, expiry in list(_idempotent_expire_times.items()):
+            # 正在执行中的幂等占位不能被清理，否则会放行重复操作。
+            if expiry <= now and _idempotent_local_cache.get(key) is not _IDEMPOTENT_PROCESSING:
+                _idempotent_expire_times.pop(key, None)
+                _idempotent_local_cache.pop(key, None)
+    finally:
+        for lock in _segment_locks:
+            lock.release()
 
 
 def _get_distributed_guard_client():
@@ -160,6 +199,8 @@ def rate_limit_decorator(annotation: RateLimit):
             now = time.time()
             redis = _get_distributed_guard_client()
             if redis is None:
+                # 清理过期的回退条目，避免一次性 key 永久驻留内存。
+                _sweep_local_guard_caches(now)
                 with _get_segment_lock(key):
                     entries = [
                         value for value in _rate_limit_local_cache.get(key, [])
@@ -172,6 +213,8 @@ def rate_limit_decorator(annotation: RateLimit):
                         )
                     entries.append(now)
                     _rate_limit_local_cache[key] = entries
+                    # 记录该 key 的回退窗口过期时间，供后台清理判定。
+                    _rate_limit_expiry[key] = now + annotation.time_window
                 return
 
             # 清理、计数和占位必须是一个原子操作，否则并发请求会共同越过阈值。
@@ -370,6 +413,8 @@ def idempotent_decorator(annotation: Idempotent):
             now = time.time()
             redis = _get_distributed_guard_client()
             if redis is None:
+                # 清理过期的回退条目，避免一次性幂等 key 永久驻留内存。
+                _sweep_local_guard_caches(now)
                 with _get_segment_lock(key):
                     if _idempotent_expire_times.get(key, 0) <= now:
                         _idempotent_local_cache.pop(key, None)
@@ -1199,12 +1244,18 @@ def clear_idempotent_cache(key: str = None) -> None:
         # 清理所有键
         if redis is not None:
             try:
-                keys = redis.keys("idempotent:*")
-                if keys:
-                    redis.delete(*keys)
-            except:
+                # 用 SCAN 游标分批删除，避免 KEYS 在大数据量下阻塞整个 Redis。
+                batch = []
+                for found in redis.scan_iter(match="idempotent:*", count=500):
+                    batch.append(found)
+                    if len(batch) >= 500:
+                        redis.delete(*batch)
+                        batch.clear()
+                if batch:
+                    redis.delete(*batch)
+            except Exception:
                 pass
-        
+
         _idempotent_local_cache.clear()
         _idempotent_expire_times.clear()
 

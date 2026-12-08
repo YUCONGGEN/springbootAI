@@ -1,5 +1,7 @@
-from typing import Dict, Callable
+from typing import Dict, Callable, Optional
 import asyncio
+import math
+import secrets
 import time
 import logging
 import threading
@@ -71,11 +73,82 @@ class Scheduler:
         if inspect.isawaitable(result):
             await result
 
+    def _try_acquire_cluster_lock(
+        self, lock_key: str, ttl_seconds: float,
+    ) -> bool:
+        """尝试获取跨实例的定时任务锁（非阻塞，单次尝试）。
+
+        返回值语义：
+        - ``True``：本实例可执行本次触发（成功抢到锁，或未配置 Redis 退化为单实例）。
+        - ``False``：其它实例已持有锁，或 Redis 已配置但本次不可用——跳过本次触发，
+          避免多实例重复执行。
+
+        锁故意不在执行结束后立即释放，而是依赖 TTL 过期，从而在一个周期内
+        只允许一个实例执行（类似 ShedLock 的 lockAtLeastFor 语义）。
+        """
+        try:
+            # 注意：此处要的是模块内的 RedisClient 实例（名字也叫 redis_client），
+            # 而不是模块本身；模块层没有 get_client，导入错对象会导致锁永远失效。
+            from springbootai.utils.redis_client import redis_client
+        except Exception:
+            return True
+        client = None
+        try:
+            client = redis_client.get_client()
+        except Exception:
+            client = None
+        if client is None:
+            # 未配置 Redis：无法跨实例协调，按单实例直接执行。
+            self._logger.debug(
+                "Distributed scheduler lock requested but Redis unavailable; "
+                "running locally lock=%s", safe_log_field(lock_key),
+            )
+            return True
+        token = secrets.token_hex(16)
+        ttl = max(1, int(math.ceil(ttl_seconds)))
+        try:
+            acquired = client.set(
+                f"scheduler:lock:{lock_key}", token, nx=True, ex=ttl,
+            )
+            return bool(acquired)
+        except Exception as exc:
+            # Redis 已配置但本次不可用：跳过本次触发，宁可漏跑一次也不重复执行。
+            self._logger.warning(
+                "Distributed scheduler lock unavailable lock=%s error_type=%s",
+                safe_log_field(lock_key), type(exc).__name__,
+            )
+            return False
+
+    async def _invoke_guarded(
+        self, task_id: str, func: Callable,
+        lock_key: Optional[str], lock_ttl: float,
+    ) -> None:
+        """执行任务；若配置了分布式锁，先在工作线程中竞争锁，抢不到则跳过本次触发。"""
+        if lock_key:
+            acquired = await asyncio.to_thread(
+                self._try_acquire_cluster_lock, lock_key, lock_ttl)
+            if not acquired:
+                self._logger.debug(
+                    "Scheduled task %s skipped; lock held by another instance",
+                    task_id,
+                )
+                return
+        await self._invoke(func)
+
     def schedule(self, task_id: str, func: Callable, **kwargs) -> None:
         fixed_rate = kwargs.get('fixed_rate')
         fixed_delay = kwargs.get('fixed_delay')
         cron = kwargs.get('cron')
         initial_delay = kwargs.get('initial_delay', 0)
+        lock_key = kwargs.get('lock_key')
+        lock_ttl = kwargs.get('lock_ttl')
+        if lock_key is not None and lock_ttl is not None:
+            try:
+                lock_ttl = float(lock_ttl)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Scheduler lock_ttl must be numeric") from exc
+            if lock_ttl <= 0:
+                raise ValueError("Scheduler lock_ttl must be greater than zero")
         if not task_id or not str(task_id).strip():
             raise ValueError("Scheduler task_id must not be empty")
         if not callable(func):
@@ -101,20 +174,26 @@ class Scheduler:
             fixed_rate = float(fixed_rate)
             if fixed_rate <= 0:
                 raise ValueError("Scheduler fixed_rate must be greater than zero")
+            # 默认锁 TTL 取周期的 90%，保证下次触发前锁已过期可被重新获取，
+            # 同时足够长以拦住同一周期内其它实例的重复执行。
+            resolved_ttl = lock_ttl if lock_ttl is not None else max(1.0, (fixed_rate / 1000.0) * 0.9)
             coroutine = self._schedule_fixed_rate(
-                task_id, func, fixed_rate, initial_delay)
+                task_id, func, fixed_rate, initial_delay, lock_key, resolved_ttl)
         elif fixed_delay is not None:
             fixed_delay = float(fixed_delay)
             if fixed_delay <= 0:
                 raise ValueError("Scheduler fixed_delay must be greater than zero")
+            resolved_ttl = lock_ttl if lock_ttl is not None else max(1.0, (fixed_delay / 1000.0) * 0.9)
             coroutine = self._schedule_fixed_delay(
-                task_id, func, fixed_delay, initial_delay)
+                task_id, func, fixed_delay, initial_delay, lock_key, resolved_ttl)
         else:
             if len(str(cron).split()) not in {5, 6}:
                 raise ValueError("Scheduler cron expression must have 5 or 6 fields")
             self._validate_cron_expression(str(cron))
+            # cron 周期不定，无法从表达式稳妥推导锁 TTL，默认 30s，可用 lock_ttl 覆盖。
+            resolved_ttl = lock_ttl if lock_ttl is not None else 30.0
             coroutine = self._schedule_cron(
-                task_id, func, str(cron), initial_delay)
+                task_id, func, str(cron), initial_delay, lock_key, resolved_ttl)
 
         # Replacing an ID is explicit and never leaves an orphan task behind.
         self.stop(task_id)
@@ -132,13 +211,14 @@ class Scheduler:
                 'task': task, 'loop': loop, 'owned_loop': owned,
             }
 
-    async def _schedule_fixed_rate(self, task_id: str, func: Callable, rate_ms: int, initial_delay: int) -> None:
+    async def _schedule_fixed_rate(self, task_id: str, func: Callable, rate_ms: int, initial_delay: int,
+                                   lock_key: Optional[str] = None, lock_ttl: float = 0.0) -> None:
         await asyncio.sleep(initial_delay / 1000)
-        
+
         while True:
             start_time = time.monotonic()
             try:
-                await self._invoke(func)
+                await self._invoke_guarded(task_id, func, lock_key, lock_ttl)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -151,12 +231,13 @@ class Scheduler:
             sleep_time = max(0, rate_ms - elapsed_ms) / 1000
             await asyncio.sleep(sleep_time)
 
-    async def _schedule_fixed_delay(self, task_id: str, func: Callable, delay_ms: int, initial_delay: int) -> None:
+    async def _schedule_fixed_delay(self, task_id: str, func: Callable, delay_ms: int, initial_delay: int,
+                                    lock_key: Optional[str] = None, lock_ttl: float = 0.0) -> None:
         await asyncio.sleep(initial_delay / 1000)
-        
+
         while True:
             try:
-                await self._invoke(func)
+                await self._invoke_guarded(task_id, func, lock_key, lock_ttl)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -167,15 +248,16 @@ class Scheduler:
             
             await asyncio.sleep(delay_ms / 1000)
 
-    async def _schedule_cron(self, task_id: str, func: Callable, cron_expr: str, initial_delay: int) -> None:
+    async def _schedule_cron(self, task_id: str, func: Callable, cron_expr: str, initial_delay: int,
+                             lock_key: Optional[str] = None, lock_ttl: float = 0.0) -> None:
         await asyncio.sleep(initial_delay / 1000)
-        
+
         while True:
             # Cron schedules wait for their first matching instant; registering
             # a future schedule must never execute the task immediately.
             await asyncio.sleep(self._parse_cron(cron_expr))
             try:
-                await self._invoke(func)
+                await self._invoke_guarded(task_id, func, lock_key, lock_ttl)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

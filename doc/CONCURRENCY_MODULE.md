@@ -150,10 +150,19 @@ future = order_service.create_order_async("U001")
 | `fixed_delay` | `Optional[int]` | `None` | 固定延迟（毫秒），上次执行**完成后**等待固定时间再执行 |
 | `cron` | `Optional[str]` | `None` | cron 表达式，支持 5 位（分 时 日 月 周）或 6 位（秒 分 时 日 月 周） |
 | `initial_delay` | `int` | `0` | 初始延迟（毫秒），启动后等待多久才开始首次执行 |
+| `distributed` | `bool` | `False` | 多实例/多进程部署时是否用 Redis 锁保证**每次触发只有一个节点执行** |
+| `lock_name` | `Optional[str]` | `None` | 分布式锁名（多实例间必须一致），为空时默认用 `beanName.methodName` |
+| `lock_ttl` | `Optional[float]` | `None` | 锁持有秒数，为空时按周期自动推导（fixed_rate/fixed_delay 取周期 90%，cron 默认 30s） |
 
 > **约束**：`fixed_rate`、`fixed_delay`、`cron` 三者**必须且只能设置一个**，否则启动时会抛 `ValueError`。
 >
 > **cron 支持的特殊字符**：`*`（任意）、`-`（区间）、`,`（列表）、`/`（步长，如 `*/5` 表示每 5 个单位）。
+
+> **⚠️ 多实例部署必读**：默认的 `@Scheduled` 调度器是**进程内**的。当你用 `uvicorn --workers N`、gunicorn 多 worker 或多个 Pod/副本部署时，**每个进程都会各自触发同一个定时任务**，导致任务被执行 N 次。
+>
+> - 需要全局只执行一次时，设 `distributed=True` 并配置好 Redis。每次触发前各节点竞争 `scheduler:lock:<lock_name>` 这把 Redis 锁，抢到的节点执行，其余节点跳过本次；锁按 `lock_ttl` 过期，下个周期重新竞争。
+> - **未配置 Redis 时**，`distributed=True` 会退化为“单实例直接执行”（无法跨进程协调），只在日志中给出 debug 提示；**Redis 已配置但本次不可用时**，该节点会跳过本次触发（宁可漏跑一次也不重复执行）。
+> - 若 `lock_ttl` 短于任务实际执行时长，锁可能在执行中过期而被其它节点再次抢到，造成重叠执行——请把 `lock_ttl` 设得不小于任务最长执行时间。
 
 ### 怎么用？
 
@@ -179,6 +188,11 @@ class ReportService:
     @Scheduled(cron="*/30 * * * * *")  # 每 30 秒执行一次（6 位 cron，含秒）
     async def heartbeat(self):
         print("心跳上报...")
+
+    # 多实例部署：每天凌晨 2 点，整个集群只有一个节点执行对账
+    @Scheduled(cron="0 0 2 * * ?", distributed=True, lock_name="daily_settlement")
+    def settle_accounts(self):
+        print("执行每日对账（全集群仅一次）...")
 ```
 
 ### 新手常见错误
@@ -189,6 +203,7 @@ class ReportService:
 | `fixed_rate=0` 或负数 | `fixed_rate` / `fixed_delay` 必须大于 0，`initial_delay` 不能小于 0 |
 | 以为 `fixed_rate` 会等上次执行完 | `fixed_rate` 是固定周期，不管上次是否完成；要等执行完再延时用 `fixed_delay` |
 | cron 表达式写成 7 位 | 本框架支持 5 位或 6 位，不支持 7 位（不含年） |
+| 多 worker / 多副本部署却不加 `distributed` | 多实例下任务会被每个进程各执行一次；需要全局唯一时设 `distributed=True` 并配置 Redis |
 
 ---
 

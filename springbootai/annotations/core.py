@@ -821,6 +821,9 @@ class Scheduled(SpringAnnotation):
         fixed_delay: Optional[int] = None,
         cron: Optional[str] = None,
         initial_delay: int = 0,
+        distributed: bool = False,
+        lock_name: Optional[str] = None,
+        lock_ttl: Optional[float] = None,
     ):
         configured = [fixed_rate is not None, fixed_delay is not None, cron is not None]
         if sum(configured) != 1:
@@ -831,11 +834,18 @@ class Scheduled(SpringAnnotation):
             raise ValueError("fixed_delay 必须大于0")
         if initial_delay < 0:
             raise ValueError("initial_delay 不能小于0")
+        if lock_ttl is not None and lock_ttl <= 0:
+            raise ValueError("lock_ttl 必须大于0")
+        # distributed=True 时，多实例/多进程部署下每次触发只允许一个节点执行，
+        # 通过 Redis 锁协调；未配置 Redis 则退化为单实例直接执行（见 Scheduler）。
         super().__init__(
             fixed_rate=fixed_rate,
             fixed_delay=fixed_delay,
             cron=cron,
             initial_delay=initial_delay,
+            distributed=distributed,
+            lock_name=lock_name,
+            lock_ttl=lock_ttl,
         )
 
 
